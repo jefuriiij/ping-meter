@@ -45,7 +45,7 @@ internal sealed class TrayContext : ApplicationContext
 
     public TrayContext()
     {
-        _config = ConfigStore.Load();
+        _config = ConfigStore.Load(out string? settingsProblem);
         ApplyAutostart(_config.StartWithWindows);
 
         _eventLog.Enabled = _config.EventLogEnabled;
@@ -79,6 +79,12 @@ internal sealed class TrayContext : ApplicationContext
             if (_pendingUpdateUrl is { } url)
                 OpenUrl(url);
         };
+
+        if (settingsProblem != null)
+        {
+            _eventLog.Warn(settingsProblem);
+            _tray.ShowBalloonTip(10_000, "PingMeter settings", settingsProblem, ToolTipIcon.Warning);
+        }
 
         _watcher = new TaskbarWatcher();
         _watcher.TaskbarsChanged += RebuildEmbedders;

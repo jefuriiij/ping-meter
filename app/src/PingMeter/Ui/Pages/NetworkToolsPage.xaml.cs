@@ -40,6 +40,10 @@ public partial class NetworkToolsPage : System.Windows.Controls.UserControl
     private bool _ipv6Available;
     private DispatcherTimer? _restartCountdown;
     private int _restartSecondsLeft;
+    private bool _initialized;
+
+    /// <summary>True while a scheduled restart can still be cancelled from this page.</summary>
+    public bool IsRestartPending => _restartCountdown is { IsEnabled: true };
 
     /// <summary>Raised before a repair runs so the owner can pause pinging.</summary>
     public event Action? RepairStarted;
@@ -81,7 +85,15 @@ public partial class NetworkToolsPage : System.Windows.Controls.UserControl
             box.ItemsSource = DohLabels;
         Loaded += (_, _) =>
         {
+            // The window keeps one instance of this page, and Loaded fires on every visit.
+            // Set the controls up once, so coming back never undoes what is typed or running.
             RefreshDnsCurrent();
+            if (_initialized)
+            {
+                UpdateIpv6Controls();
+                return;
+            }
+            _initialized = true;
             var status = DnsInfo.GetActive();
             // Start the toggle where the adapter is: on when IPv6 DNS is already set by hand.
             Ipv6Toggle.IsChecked = _ipv6Available && status?.Ipv6IsManual == true;
@@ -280,7 +292,7 @@ public partial class NetworkToolsPage : System.Windows.Controls.UserControl
     {
         try
         {
-            Process.Start(new ProcessStartInfo("shutdown.exe",
+            Process.Start(new ProcessStartInfo(NetworkRepair.SystemTool("shutdown.exe"),
                 "/r /t 15 /c \"Restarting to finish PingMeter's network reset\"")
             {
                 UseShellExecute = false,
@@ -314,6 +326,8 @@ public partial class NetworkToolsPage : System.Windows.Controls.UserControl
         _restartCountdown.Start();
     }
 
+    public void ShowRestartBar() => RestartButtons.BringIntoView();
+
     /// <summary>Also serves as "Cancel restart" once a restart has been scheduled.</summary>
     private void OnRestartLater(object sender, RoutedEventArgs e)
     {
@@ -323,7 +337,7 @@ public partial class NetworkToolsPage : System.Windows.Controls.UserControl
             _restartCountdown = null;
             try
             {
-                Process.Start(new ProcessStartInfo("shutdown.exe", "/a") { UseShellExecute = false, CreateNoWindow = true });
+                Process.Start(new ProcessStartInfo(NetworkRepair.SystemTool("shutdown.exe"), "/a") { UseShellExecute = false, CreateNoWindow = true });
                 Log("Restart cancelled. Restart later to finish the reset.");
             }
             catch

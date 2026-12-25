@@ -25,29 +25,40 @@
                 IsClosable="True"
                 IsOpen="False" />
 
-            <!--  Restart offer, shown after a reset that needs one  -->
+            <!--  Restart offer, shown after a reset that needs one. The buttons sit below the
+                  bar, not in InfoBar.Content: WPF-UI's InfoBar template never draws that.  -->
             <ui:InfoBar
                 x:Name="RestartBar"
-                Margin="0,0,0,16"
+                Margin="0,0,0,8"
                 IsClosable="False"
                 IsOpen="False"
                 Severity="Warning"
-                Title="Restart required">
-                <ui:InfoBar.Content>
-                    <StackPanel Margin="0,8,0,0" Orientation="Horizontal">
-                        <ui:Button
-                            x:Name="RestartNowButton"
-                            Margin="0,0,8,0"
-                            Appearance="Primary"
-                            Click="OnRestartNow"
-                            Content="Restart now" />
-                        <ui:Button
-                            x:Name="RestartCancelButton"
-                            Click="OnRestartLater"
-                            Content="Later" />
-                    </StackPanel>
-                </ui:InfoBar.Content>
-            </ui:InfoBar>
+                Title="Restart required" />
+            <StackPanel
+                x:Name="RestartButtons"
+                Margin="0,0,0,16"
+                Orientation="Horizontal">
+                <StackPanel.Style>
+                    <Style TargetType="StackPanel">
+                        <Setter Property="Visibility" Value="Collapsed" />
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding IsOpen, ElementName=RestartBar}" Value="True">
+                                <Setter Property="Visibility" Value="Visible" />
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </StackPanel.Style>
+                <ui:Button
+                    x:Name="RestartNowButton"
+                    Margin="0,0,8,0"
+                    Appearance="Primary"
+                    Click="OnRestartNow"
+                    Content="Restart now" />
+                <ui:Button
+                    x:Name="RestartCancelButton"
+                    Click="OnRestartLater"
+                    Content="Later" />
+            </StackPanel>
 
             <TextBlock
                 Margin="0,0,0,8"

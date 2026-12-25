@@ -13,7 +13,12 @@ namespace PingMeter.Ui;
 /// </summary>
 public partial class SettingsWindow : FluentWindow
 {
+    private const int NetworkPageIndex = 2;
+
     private readonly SettingsViewModel _viewModel;
+
+    /// <summary>Kept for the window's lifetime: a running repair and "Cancel restart" live on it.</summary>
+    private NetworkToolsPage? _networkPage;
 
     /// <summary>Raised on Save with the edited config — same contract as the classic dialog.</summary>
     public event Action<AppConfig>? ConfigSaved;
@@ -45,7 +50,7 @@ public partial class SettingsWindow : FluentWindow
         {
             "general" => new GeneralPage { DataContext = _viewModel },
             "advanced" => new AdvancedPage { DataContext = _viewModel },
-            "network" => BuildNetworkPage(),
+            "network" => _networkPage ??= BuildNetworkPage(),
             _ => new PlaceholderPage(),
         };
     }
@@ -97,4 +102,19 @@ public partial class SettingsWindow : FluentWindow
     }
 
     private void OnCancel(object sender, RoutedEventArgs e) => Close();
+
+    /// <summary>
+    /// While a restart is counting down, closing would take the only "Cancel restart" button
+    /// with it, so show that button instead. The window closes normally again afterwards.
+    /// </summary>
+    protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+    {
+        if (_networkPage is { IsRestartPending: true })
+        {
+            e.Cancel = true;
+            SelectPage(NetworkPageIndex);
+            _networkPage.ShowRestartBar();
+        }
+        base.OnClosing(e);
+    }
 }

@@ -1,5 +1,6 @@
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using Microsoft.Win32;
 
 namespace PingMeter.Network;
@@ -54,7 +55,11 @@ internal static class DnsInfo
     {
         try
         {
-            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            // With Wi-Fi and cable both connected, Windows sends traffic over the default route
+            // with the lowest metric, so look at that adapter first. The sort is stable: adapters
+            // without a known metric keep Windows' own order, at the end.
+            var metrics = DefaultRouteMetrics();
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces().OrderBy(n => MetricOf(n, metrics)))
             {
                 if (nic.OperationalStatus != OperationalStatus.Up)
                     continue;
@@ -111,6 +116,58 @@ internal static class DnsInfo
         }
         return null;
     }
+
+    private static uint MetricOf(NetworkInterface nic, Dictionary<int, uint> metrics)
+    {
+        try
+        {
+            return metrics.GetValueOrDefault(nic.GetIPProperties().GetIPv4Properties().Index, uint.MaxValue);
+        }
+        catch
+        {
+            return uint.MaxValue; // no IPv4 on this adapter
+        }
+    }
+
+    /// <summary>
+    /// Lowest IPv4 default-route metric per interface index. Windows reports the route metric
+    /// and the interface metric already added together here, which is what it compares itself.
+    /// </summary>
+    private static Dictionary<int, uint> DefaultRouteMetrics()
+    {
+        // MIB_IPFORWARDTABLE: a row count, then rows of 14 DWORDs.
+        const int rowSize = 14 * 4, maskOffset = 4, indexOffset = 16, metricOffset = 36;
+        const uint insufficientBuffer = 122;
+
+        var metrics = new Dictionary<int, uint>();
+        int size = 0;
+        uint error = GetIpForwardTable(null, ref size, false);
+        byte[] table = [];
+        // The table can grow between the two calls, so allow a few tries.
+        for (int i = 0; i < 3 && error == insufficientBuffer; i++)
+        {
+            table = new byte[size];
+            error = GetIpForwardTable(table, ref size, false);
+        }
+        if (error != 0 || table.Length < 4)
+            return metrics;
+
+        int count = BitConverter.ToInt32(table, 0);
+        for (int i = 0; i < count; i++)
+        {
+            int row = 4 + i * rowSize;
+            if (BitConverter.ToUInt32(table, row) != 0 || BitConverter.ToUInt32(table, row + maskOffset) != 0)
+                continue; // not 0.0.0.0/0
+            int index = BitConverter.ToInt32(table, row + indexOffset);
+            uint metric = BitConverter.ToUInt32(table, row + metricOffset);
+            if (!metrics.TryGetValue(index, out uint best) || metric < best)
+                metrics[index] = metric;
+        }
+        return metrics;
+    }
+
+    [DllImport("iphlpapi.dll")]
+    private static extern uint GetIpForwardTable(byte[]? table, ref int size, bool order);
 
     /// <summary>Current DNS-over-HTTPS setting for one server (reading needs no elevation).</summary>
     public static DohSetting GetDoh(string adapterId, string server)

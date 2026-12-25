@@ -484,11 +484,17 @@ internal static class NetworkRepair
         return list;
     }
 
+    /// <summary>
+    /// Full path of a Windows tool. A bare file name is looked up in this exe's own folder
+    /// first, so an "ipconfig.exe" planted next to it in Downloads would run, even as admin.
+    /// </summary>
+    internal static string SystemTool(string fileName) => Path.Combine(Environment.SystemDirectory, fileName);
+
     private static int RunCommand(string fileName, string arguments, TimeSpan timeout)
     {
         try
         {
-            using var process = Process.Start(new ProcessStartInfo(fileName, arguments)
+            using var process = Process.Start(new ProcessStartInfo(SystemTool(fileName), arguments)
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
