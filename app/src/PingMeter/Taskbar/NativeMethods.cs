@@ -1,6 +1,10 @@
 using System.Runtime.InteropServices;
 using System.Text;
 
+// Every DllImport in this app is a Windows DLL. Without this, .NET looks in the exe's own folder
+// first, so a DLL planted next to PingMeter.exe in Downloads would be loaded instead.
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+
 namespace PingMeter.Taskbar;
 
 internal static class NativeMethods
