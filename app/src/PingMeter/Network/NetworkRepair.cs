@@ -1,7 +1,10 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.IO.Pipes;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Principal;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Win32;
 
@@ -54,7 +57,9 @@ internal sealed record DnsRequest(
 /// One-click internet repair (the classic flushdns/release/renew/winsock/tcpip sequence).
 /// The main app runs unelevated by design (taskbar embedding requires it), while most of
 /// these commands need admin — so the full reset relaunches this same exe elevated in a
-/// headless helper mode that runs the commands, writes a JSON result, and exits.
+/// headless helper mode that runs the commands, reports each step over a named pipe, and exits.
+/// A pipe, not a file in %APPDATA%: when someone else's admin account answers the permission
+/// prompt, the helper runs as that account and has a different %APPDATA%.
 /// </summary>
 internal static class NetworkRepair
 {
@@ -62,13 +67,12 @@ internal static class NetworkRepair
     public const string SetDnsArgument = "--set-dns";
     public const string FlushDnsArgument = "--flush-dns";
 
-    private static readonly string ResultFile = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PingMeter", "repair-result.json");
+    private const string PipePrefix = "PingMeter-";
 
-    // One JSON line per completed step, appended by the elevated helper and polled by the
-    // main app to drive the progress bar and activity log while the helper runs.
-    private static readonly string ProgressFile = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PingMeter", "repair-progress.jsonl");
+    /// <summary>The helper's last line. Without it the helper stopped before it was done.</summary>
+    private const string EndOfReport = "END";
+
+    private static readonly TimeSpan StepTimeout = TimeSpan.FromSeconds(60);
 
     private sealed record Step(string Name, string FileName, string Arguments, bool RequiresRestart);
 
@@ -94,140 +98,178 @@ internal static class NetworkRepair
         if (exitCode == 0)
             return new RepairResult(RepairOutcome.Success, [new RepairStepResult("Clear DNS cache", 0, true, false)], null);
 
-        return await RunHelperAsync(FlushDnsArgument, "The DNS helper");
+        return await RunHelperAsync(FlushDnsArgument, "The DNS helper", TimeSpan.FromMinutes(2));
     }
 
-    /// <summary>Elevated child entry for "--flush-dns".</summary>
-    public static void RunFlushDnsHelper() =>
-        WriteResults([RunStep("Clear DNS cache", "ipconfig.exe", "/flushdns")]);
-
-    /// <summary>Relaunch this exe elevated (UAC prompt) to run all five steps; await its JSON result.</summary>
-    public static async Task<RepairResult> RunFullResetAsync(IProgress<RepairProgress>? progress = null)
+    /// <summary>Relaunch this exe elevated (UAC prompt) to run all five steps, reporting each as it finishes.</summary>
+    public static Task<RepairResult> RunFullResetAsync(IProgress<RepairProgress>? progress = null)
     {
-        try
+        int done = 0;
+        return RunHelperAsync(HelperArgument, "The repair helper", FullResetSteps.Length * StepTimeout, step =>
         {
-            File.Delete(ResultFile);
-            File.Delete(ProgressFile);
-        }
-        catch
-        {
-            // stale result cleanup is best-effort
-        }
-
-        Process helper;
-        try
-        {
-            helper = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, HelperArgument)
-            {
-                UseShellExecute = true,
-                Verb = "runas",
-            })!;
-        }
-        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223) // ERROR_CANCELLED: UAC declined
-        {
-            return new RepairResult(RepairOutcome.Cancelled, [], "Windows permission was not granted.");
-        }
-        catch (Exception ex)
-        {
-            return new RepairResult(RepairOutcome.Failed, [], ex.Message);
-        }
-
-        using (helper)
-        {
-            var stopwatch = Stopwatch.StartNew();
-            int reported = 0;
-            while (!helper.HasExited)
-            {
-                if (stopwatch.Elapsed > TimeSpan.FromMinutes(2))
-                    return new RepairResult(RepairOutcome.Failed, [], "The repair helper did not finish within 2 minutes.");
-                await Task.Delay(300);
-                reported = ReportNewProgress(progress, reported);
-            }
-            ReportNewProgress(progress, reported); // catch the final step(s)
-        }
-
-        return ReadResultFile();
+            done++;
+            string? next = done < FullResetSteps.Length ? FullResetSteps[done].Name : null;
+            progress?.Report(new RepairProgress(done, FullResetSteps.Length, next, step));
+        });
     }
 
     /// <summary>
     /// Change the active adapter's IPv4 DNS (and its encryption settings) via the elevated
     /// helper. <see cref="DnsRequest.Automatic"/> means hand control back to DHCP.
     /// </summary>
-    public static async Task<RepairResult> RunSetDnsAsync(DnsRequest request)
+    public static Task<RepairResult> RunSetDnsAsync(DnsRequest request)
     {
-        try
-        {
-            File.Delete(ResultFile);
-        }
-        catch
-        {
-        }
-
         string payload = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(request));
-        return await RunHelperAsync($"{SetDnsArgument} {payload}", "The DNS helper");
+        return RunHelperAsync($"{SetDnsArgument} {payload}", "The DNS helper", TimeSpan.FromMinutes(2));
     }
 
-    /// <summary>Relaunch this exe elevated with <paramref name="arguments"/>; await its JSON result.</summary>
-    private static async Task<RepairResult> RunHelperAsync(string arguments, string helperName)
+    /// <summary>Relaunch this exe elevated with <paramref name="arguments"/> and collect the steps it reports.</summary>
+    private static async Task<RepairResult> RunHelperAsync(
+        string arguments, string helperName, TimeSpan timeout, Action<RepairStepResult>? onStep = null)
     {
-        try
-        {
-            File.Delete(ResultFile);
-        }
-        catch
-        {
-        }
+        var steps = new List<RepairStepResult>();
+        RepairResult Fail(string error) => new(RepairOutcome.Failed, steps, error);
 
-        Process helper;
         try
         {
-            helper = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, arguments)
+            // The default pipe access lets this user and administrators in, so it also works
+            // when the helper runs under another admin account.
+            string pipeName = PipePrefix + Guid.NewGuid().ToString("N");
+            using var pipe = new NamedPipeServerStream(pipeName, PipeDirection.In, 1,
+                PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+            using var limit = new CancellationTokenSource();
+            Task connected = pipe.WaitForConnectionAsync(limit.Token);
+
+            using Process helper = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, $"{arguments} {pipeName}")
             {
                 UseShellExecute = true,
                 Verb = "runas",
             })!;
+            limit.CancelAfter(timeout); // from here: the wait for the permission prompt doesn't count
+
+            await Task.WhenAny(connected, helper.WaitForExitAsync(limit.Token));
+            // The exit can be noticed just before the connection it made; allow for that.
+            if (!connected.IsCompleted && await Task.WhenAny(connected, Task.Delay(1000, limit.Token)) != connected)
+                return Fail($"{helperName} closed before it started.");
+            await connected;
+
+            using var reader = new StreamReader(pipe);
+            while (await reader.ReadLineAsync(limit.Token) is { } line)
+            {
+                if (line == EndOfReport)
+                {
+                    return steps.Count == 0
+                        ? Fail($"{helperName} produced no results.")
+                        : new RepairResult(steps.All(s => s.Ok) ? RepairOutcome.Success : RepairOutcome.PartialFailure, steps, null);
+                }
+                if (JsonSerializer.Deserialize<RepairStepResult>(line) is { } step)
+                {
+                    steps.Add(step);
+                    onStep?.Invoke(step);
+                }
+            }
+            return Fail($"{helperName} stopped before it was done.");
         }
-        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223) // UAC declined
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223) // ERROR_CANCELLED: UAC declined
         {
             return new RepairResult(RepairOutcome.Cancelled, [], "Windows permission was not granted.");
         }
+        catch (OperationCanceledException)
+        {
+            return Fail($"{helperName} did not finish in time.");
+        }
         catch (Exception ex)
         {
-            return new RepairResult(RepairOutcome.Failed, [], ex.Message);
+            return Fail(ex.Message);
         }
-
-        using (helper)
-        {
-            Task done = helper.WaitForExitAsync();
-            if (await Task.WhenAny(done, Task.Delay(TimeSpan.FromMinutes(2))) != done)
-                return new RepairResult(RepairOutcome.Failed, [], $"{helperName} did not finish within 2 minutes.");
-        }
-        return ReadResultFile();
     }
 
     /// <summary>
-    /// Elevated child entry for "--set-dns &lt;base64 json&gt;". Everything is re-validated
-    /// here — this runs with admin rights, so nothing from the payload is trusted blindly.
+    /// Entry point for the elevated child process (see Program.cs). No UI, no mutex: run the
+    /// steps, report each one, exit. False when the arguments don't ask for a helper.
     /// </summary>
-    public static void RunSetDnsHelper(string[] args)
+    public static bool TryRunHelper(string[] args)
+    {
+        if (args.Length == 0 || args[0] is not (HelperArgument or SetDnsArgument or FlushDnsArgument))
+            return false;
+
+        // Connect before changing anything: with nobody listening, nothing should happen.
+        using var pipe = ConnectToApp(args[^1]);
+        if (pipe is null)
+            return true;
+
+        switch (args[0])
+        {
+            case HelperArgument:
+                foreach (var step in FullResetSteps)
+                {
+                    int exitCode = RunCommand(step.FileName, step.Arguments, StepTimeout);
+                    Send(pipe, JsonSerializer.Serialize(new RepairStepResult(step.Name, exitCode, exitCode == 0, step.RequiresRestart)));
+                }
+                break;
+            case SetDnsArgument:
+                foreach (var result in SetDns(args[1]))
+                    Send(pipe, JsonSerializer.Serialize(result));
+                break;
+            case FlushDnsArgument:
+                Send(pipe, JsonSerializer.Serialize(RunStep("Clear DNS cache", "ipconfig.exe", "/flushdns")));
+                break;
+        }
+        Send(pipe, EndOfReport);
+        return true;
+    }
+
+    private static NamedPipeClientStream? ConnectToApp(string pipeName)
+    {
+        // This runs as admin, so accept only the exact kind of name the app makes, and let the
+        // other end see who we are but never act as us.
+        if (!pipeName.StartsWith(PipePrefix, StringComparison.Ordinal) ||
+            !Guid.TryParseExact(pipeName[PipePrefix.Length..], "N", out _))
+            return null;
+        var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.Out, PipeOptions.None, TokenImpersonationLevel.Identification);
+        try
+        {
+            pipe.Connect(5000);
+            return pipe;
+        }
+        catch
+        {
+            pipe.Dispose();
+            return null;
+        }
+    }
+
+    private static void Send(NamedPipeClientStream pipe, string line)
+    {
+        try
+        {
+            pipe.Write(Encoding.UTF8.GetBytes(line + "\n"));
+        }
+        catch
+        {
+            // The app is gone. Finish anyway: stopping after "release IP" would leave the PC offline.
+        }
+    }
+
+    /// <summary>
+    /// The work behind "--set-dns &lt;base64 json&gt;". Everything is re-validated here: this
+    /// runs with admin rights, so nothing from the payload is trusted blindly.
+    /// </summary>
+    private static List<RepairStepResult> SetDns(string payload)
     {
         var results = new List<RepairStepResult>();
         DnsRequest? request = null;
         try
         {
-            if (args.Length >= 2)
-                request = JsonSerializer.Deserialize<DnsRequest>(Convert.FromBase64String(args[1]));
+            request = JsonSerializer.Deserialize<DnsRequest>(Convert.FromBase64String(payload));
         }
         catch
         {
-            request = null;
+            // rejected below
         }
 
         if (request is null || request.InterfaceIndex <= 0 || !IsAdapterGuid(request.AdapterId))
-        {
-            WriteResults([new RepairStepResult("Invalid arguments", -4, false, false)]);
-            return;
-        }
+            return [new RepairStepResult("Invalid arguments", -4, false, false)];
 
         int? v6Index = request.Ipv6InterfaceIndex is > 0 ? request.Ipv6InterfaceIndex : null;
         if (request.Automatic)
@@ -241,10 +283,7 @@ internal static class NetworkRepair
             var servers = ValidServers(request.Primary, request.Secondary, ipv6: false);
             var v6Servers = request.SetIpv6 ? ValidServers(request.Ipv6Primary, request.Ipv6Secondary, ipv6: true) : [];
             if (servers.Count == 0 || (request.SetIpv6 && v6Index != null && v6Servers.Count == 0))
-            {
-                WriteResults([new RepairStepResult("Invalid arguments", -4, false, false)]);
-                return;
-            }
+                return [new RepairStepResult("Invalid arguments", -4, false, false)];
 
             SetFamilyStatic(results, request.AdapterId, request.InterfaceIndex, servers, ipv6: false);
             if (v6Index is { } i6)
@@ -257,7 +296,7 @@ internal static class NetworkRepair
         }
 
         results.Add(RunStep("Clear DNS cache", "ipconfig.exe", "/flushdns"));
-        WriteResults(results);
+        return results;
     }
 
     /// <summary>Main then backup, keeping only real addresses of the family, in Windows' own text form.</summary>
@@ -373,115 +412,8 @@ internal static class NetworkRepair
 
     private static RepairStepResult RunStep(string name, string fileName, string arguments)
     {
-        int exitCode = RunCommand(fileName, arguments, TimeSpan.FromSeconds(60));
+        int exitCode = RunCommand(fileName, arguments, StepTimeout);
         return new RepairStepResult(name, exitCode, exitCode == 0, RequiresRestart: false);
-    }
-
-    private static RepairResult ReadResultFile()
-    {
-        try
-        {
-            var steps = JsonSerializer.Deserialize<List<RepairStepResult>>(File.ReadAllText(ResultFile)) ?? [];
-            RepairOutcome outcome =
-                steps.Count == 0 ? RepairOutcome.Failed :
-                steps.All(s => s.Ok) ? RepairOutcome.Success :
-                RepairOutcome.PartialFailure;
-            return new RepairResult(outcome, steps, steps.Count == 0 ? "The helper produced no results." : null);
-        }
-        catch (Exception ex)
-        {
-            return new RepairResult(RepairOutcome.Failed, [], $"Couldn't read the result: {ex.Message}");
-        }
-    }
-
-    /// <summary>
-    /// Entry point for the elevated child process (see Program.cs). No UI, no mutex —
-    /// just run the steps, write the JSON result, exit.
-    /// </summary>
-    public static void RunElevatedHelper()
-    {
-        try
-        {
-            File.Delete(ProgressFile);
-        }
-        catch
-        {
-        }
-
-        var results = new List<RepairStepResult>();
-        foreach (var step in FullResetSteps)
-        {
-            int exitCode = RunCommand(step.FileName, step.Arguments, TimeSpan.FromSeconds(60));
-            var result = new RepairStepResult(step.Name, exitCode, exitCode == 0, step.RequiresRestart);
-            results.Add(result);
-            try
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(ProgressFile)!);
-                File.AppendAllText(ProgressFile, JsonSerializer.Serialize(result) + Environment.NewLine);
-            }
-            catch
-            {
-                // progress is advisory; the final result file is what matters
-            }
-        }
-
-        WriteResults(results);
-    }
-
-    private static void WriteResults(List<RepairStepResult> results)
-    {
-        try
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(ResultFile)!);
-            File.WriteAllText(ResultFile, JsonSerializer.Serialize(results));
-        }
-        catch
-        {
-            // the parent treats a missing result file as failure
-        }
-    }
-
-    /// <summary>Report any steps that completed since the last poll; returns the new reported count.</summary>
-    private static int ReportNewProgress(IProgress<RepairProgress>? progress, int alreadyReported)
-    {
-        if (progress is null)
-            return alreadyReported;
-        List<RepairStepResult> steps = ReadProgressSteps();
-        for (int i = alreadyReported; i < steps.Count; i++)
-        {
-            string? currentStep = i + 1 < FullResetSteps.Length ? FullResetSteps[i + 1].Name : null;
-            progress.Report(new RepairProgress(i + 1, FullResetSteps.Length, currentStep, steps[i]));
-        }
-        return Math.Max(alreadyReported, steps.Count);
-    }
-
-    private static List<RepairStepResult> ReadProgressSteps()
-    {
-        var list = new List<RepairStepResult>();
-        try
-        {
-            if (!File.Exists(ProgressFile))
-                return list;
-            foreach (string line in File.ReadAllLines(ProgressFile))
-            {
-                if (string.IsNullOrWhiteSpace(line))
-                    continue;
-                try
-                {
-                    if (JsonSerializer.Deserialize<RepairStepResult>(line) is { } step)
-                        list.Add(step);
-                }
-                catch
-                {
-                    // a partially written last line — picked up on the next poll
-                }
-            }
-        }
-        catch
-        {
-            // brief write/read collision — next poll will succeed
-        }
-        return list;
     }
 
     /// <summary>

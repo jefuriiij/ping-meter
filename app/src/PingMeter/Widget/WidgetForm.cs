@@ -16,9 +16,17 @@ internal sealed class WidgetForm : Form
     // breaks dark-mode context menus on the Win11 taskbar.
     private static readonly Color KeyColor = Color.FromArgb(1, 0, 1);
 
-    private static readonly Color GoodColor = Color.FromArgb(102, 187, 106);
-    private static readonly Color WarnColor = Color.FromArgb(255, 179, 0);
-    private static readonly Color BadColor = Color.FromArgb(239, 83, 80);
+    private sealed record Palette(Color Good, Color Warn, Color Bad, Color Muted, Color Background);
+
+    private static readonly Palette DarkTaskbar = new(
+        Color.FromArgb(102, 187, 106), Color.FromArgb(255, 179, 0), Color.FromArgb(239, 83, 80),
+        Color.FromArgb(160, 160, 160), Color.FromArgb(32, 32, 32));
+
+    // Darker shades of the same colors: the bright ones are 1.5 to 3:1 on a light taskbar,
+    // these are above 5:1.
+    private static readonly Palette LightTaskbar = new(
+        Color.FromArgb(24, 112, 34), Color.FromArgb(140, 80, 0), Color.FromArgb(196, 26, 26),
+        Color.FromArgb(96, 96, 96), Color.FromArgb(238, 238, 238));
 
     private const int SparklinePoints = 24;
 
@@ -153,7 +161,8 @@ internal sealed class WidgetForm : Form
     {
         var g = e.Graphics;
         bool transparent = _config.TransparentBackground;
-        Color background = transparent ? KeyColor : ThemeBackground();
+        Palette palette = IsLightTheme() ? LightTaskbar : DarkTaskbar;
+        Color background = transparent ? KeyColor : palette.Background;
         using (var bg = new SolidBrush(background))
             g.FillRectangle(bg, ClientRectangle);
 
@@ -163,22 +172,22 @@ internal sealed class WidgetForm : Form
         if (_paused)
         {
             text = "||";
-            textColor = MutedText();
+            textColor = palette.Muted;
         }
         else if (snapshot?.Current is not { } current)
         {
             text = "--";
-            textColor = MutedText();
+            textColor = palette.Muted;
         }
         else if (current.IsLost)
         {
             text = "T/O";
-            textColor = BadColor;
+            textColor = palette.Bad;
         }
         else
         {
             text = $"{current.RoundtripMs} ms";
-            textColor = ColorFor(current.RoundtripMs!.Value);
+            textColor = ColorFor(current.RoundtripMs!.Value, palette);
         }
 
         // Grayscale AA blends toward the colorkey and fringes when transparent; use crisp
@@ -193,7 +202,7 @@ internal sealed class WidgetForm : Form
         {
             var sparkRect = new Rectangle(pad, Dpi(3), Dpi(36), ClientSize.Height - Dpi(6));
             if (!_paused)
-                DrawSparkline(g, sparkRect, snapshot);
+                DrawSparkline(g, sparkRect, snapshot, palette);
             textLeft = sparkRect.Right + Dpi(6);
         }
 
@@ -218,7 +227,7 @@ internal sealed class WidgetForm : Form
             float top = Math.Max(0f, (ClientSize.Height - mainHeight - lossHeight) / 2f);
             g.DrawString(text, _font, brush,
                 new RectangleF(columnLeft, top, columnWidth, mainHeight), format);
-            using var lossBrush = new SolidBrush(BadColor);
+            using var lossBrush = new SolidBrush(palette.Bad);
             g.DrawString(lossText, _lossFont, lossBrush,
                 new RectangleF(columnLeft, top + mainHeight, columnWidth, lossHeight), format);
         }
@@ -229,7 +238,7 @@ internal sealed class WidgetForm : Form
         }
     }
 
-    private void DrawSparkline(Graphics g, Rectangle rect, StatsSnapshot? snapshot)
+    private void DrawSparkline(Graphics g, Rectangle rect, StatsSnapshot? snapshot, Palette palette)
     {
         long?[] series = snapshot?.Series ?? [];
         if (series.Length == 0)
@@ -246,15 +255,15 @@ internal sealed class WidgetForm : Form
             float height = value is null
                 ? rect.Height
                 : Math.Max(2f, rect.Height * Math.Min(1f, value.Value / (float)scaleMax));
-            Color color = value is null ? BadColor : ColorFor(value.Value);
+            Color color = value is null ? palette.Bad : ColorFor(value.Value, palette);
             using var brush = new SolidBrush(color);
             g.FillRectangle(brush, right - barWidth + 0.5f, rect.Bottom - height, Math.Max(1f, barWidth - 1f), height);
         }
     }
 
-    private Color ColorFor(long ms) =>
-        ms < _config.GreenBelowMs ? GoodColor :
-        ms < _config.YellowBelowMs ? WarnColor : BadColor;
+    private Color ColorFor(long ms, Palette palette) =>
+        ms < _config.GreenBelowMs ? palette.Good :
+        ms < _config.YellowBelowMs ? palette.Warn : palette.Bad;
 
     private static string BuildTooltip(StatsSnapshot snapshot, bool paused, string target, string? dnsSummary)
     {
@@ -296,12 +305,6 @@ internal sealed class WidgetForm : Form
             return true;
         }
     }
-
-    private static Color ThemeBackground() =>
-        IsLightTheme() ? Color.FromArgb(238, 238, 238) : Color.FromArgb(32, 32, 32);
-
-    private static Color MutedText() =>
-        IsLightTheme() ? Color.FromArgb(96, 96, 96) : Color.FromArgb(160, 160, 160);
 
     protected override void Dispose(bool disposing)
     {

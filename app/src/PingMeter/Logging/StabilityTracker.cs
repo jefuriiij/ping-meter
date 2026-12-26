@@ -22,6 +22,7 @@ internal sealed class StabilityTracker
     private readonly EventLogger _log;
     private readonly AppConfig _config;
 
+    private string? _target;
     private State _state = State.Ok;
     private int _consecutiveLost;
     private DateTime _downSince;
@@ -43,7 +44,7 @@ internal sealed class StabilityTracker
         _config = config;
     }
 
-    /// <summary>Call when the target changes — old state is meaningless for a new host.</summary>
+    /// <summary>Forget the current outage or slowdown. The hourly numbers carry on.</summary>
     public void Reset()
     {
         _state = State.Ok;
@@ -55,6 +56,14 @@ internal sealed class StabilityTracker
 
     public void Process(string target, PingSample sample)
     {
+        if (_target != target)
+        {
+            // Close the old host's numbers under its own name; nothing carries over.
+            if (_target != null)
+                EmitSummary(_target, "summary before target switch");
+            Reset();
+            _target = target;
+        }
         EmitHourlySummaryIfDue(target);
         Accumulate(sample);
 
@@ -140,13 +149,19 @@ internal sealed class StabilityTracker
         int hour = DateTime.Now.Hour;
         if (hour == _hour)
             return;
+        EmitSummary(target, "hourly summary");
+        _hour = hour;
+    }
+
+    /// <summary>Log what was collected so far, if anything, and start counting from zero.</summary>
+    private void EmitSummary(string target, string label)
+    {
         if (_count > 0)
         {
             int ok = _count - _lost;
             string stats = ok > 0 ? $"min {_min} / avg {_sum / ok} / max {_max} ms" : "no successful pings";
-            _log.Info($"{target}: hourly summary: {stats}, loss {100.0 * _lost / _count:0.#}% ({_count} samples)");
+            _log.Info($"{target}: {label}: {stats}, loss {100.0 * _lost / _count:0.#}% ({_count} samples)");
         }
-        _hour = hour;
         _count = 0;
         _lost = 0;
         _sum = 0;

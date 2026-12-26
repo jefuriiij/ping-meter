@@ -260,6 +260,8 @@ internal sealed class TrayContext : ApplicationContext
             return;
 
         var result = await UpdateChecker.CheckAsync(); // resumes on the UI thread
+        if (result is UpdateResult.Failed)
+            return; // often just no network yet after startup; the hourly timer tries again
         _config.LastUpdateCheckUtc = DateTime.UtcNow;
 
         if (result is UpdateResult.UpdateAvailable update &&
@@ -278,8 +280,11 @@ internal sealed class TrayContext : ApplicationContext
     private async Task CheckForUpdatesManualAsync()
     {
         var result = await UpdateChecker.CheckAsync();
-        _config.LastUpdateCheckUtc = DateTime.UtcNow;
-        ConfigStore.Save(_config);
+        if (result is not UpdateResult.Failed)
+        {
+            _config.LastUpdateCheckUtc = DateTime.UtcNow;
+            ConfigStore.Save(_config);
+        }
 
         switch (result)
         {
@@ -434,13 +439,16 @@ internal sealed class TrayContext : ApplicationContext
 
     private void ApplySettings(AppConfig updated)
     {
+        // The dialog edited a clone from when it opened, and has no control for the active
+        // target: keep the one picked from the menu since then. Normalize moves on to the
+        // first target when the active one was just removed from the list.
+        updated.ActiveTarget = _config.ActiveTarget;
         updated.Normalize();
         bool monitorsChanged = updated.Monitors != _config.Monitors;
         bool statsChanged = updated.StatsWindow != _config.StatsWindow;
         bool targetChanged = !string.Equals(updated.ActiveTarget, _config.ActiveTarget, StringComparison.OrdinalIgnoreCase);
 
-        // The dialog edited a clone from when it opened — don't let it roll back
-        // update-check state written by the background checker since then.
+        // Likewise for the update-check state the background checker wrote since then.
         updated.LastUpdateCheckUtc = _config.LastUpdateCheckUtc;
         updated.LastNotifiedVersion = _config.LastNotifiedVersion;
 
